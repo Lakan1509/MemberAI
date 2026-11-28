@@ -58,6 +58,16 @@ Treatment sends the intent and up to 20 candidate records to the configured mode
 
 The proof-of-concept serving boundary is a trusted local network. A public deployment needs identity from an authenticated gateway, rate limiting, event retention controls, and shared storage for multiple replicas. SQLite records recommendation responses as server-side exposures and persists hashed request fingerprints. The Redis feature write is best effort after durable click logging. Raw intents are sent only to the configured inference endpoint during treatment and are omitted from the event database.
 
+## Train the retriever separately
+
+```bash
+python -m pipelines.train_two_tower --device cpu --epochs 5
+# On an Apple Silicon Mac with MPS available:
+python -m pipelines.train_two_tower --device mps --epochs 5
+```
+
+The standalone command writes `artifacts/retrieval-only/` by default. Each epoch reports Recall@20 and NDCG@10 on the middle timestamp window. The last timestamp window stays reserved for the final two-stage comparison. The standalone output includes embeddings, the FAISS index, catalog mappings, and `retrieval_epochs.json`. Use `python -m memberai.train` to also train XGBoost and generate the serving bundle in `artifacts/`.
+
 ## Benchmarks
 
 The trainer uses one global timestamp split with 800,164 training ratings, 100,024 ranker-validation ratings, and 100,021 held-out test ratings. Ratings of at least four define relevance. Embeddings and popularity use the first window. XGBoost learns from candidates in the second window, including a genre feature derived from prior interactions. Test evaluation uses an empty session feature and measures 1,186 users with 54,334 held-out relevant items in the trained catalog. Users with no embedding receive popularity candidates. Unseen items outside the train catalog are excluded, so the metrics describe ranking within the eligible catalog.
