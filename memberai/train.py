@@ -7,11 +7,6 @@ import time
 
 import faiss
 import numpy as np
-import torch
-from xgboost import XGBClassifier
-
-from memberai.retrieval import Catalog
-from pipelines.train_two_tower import fit_tower
 
 
 def read_rows(path):
@@ -64,6 +59,11 @@ def evaluate_retrieval(user_vectors, item_vectors, users, history, relevant, pop
 
 
 def main(retrieval_only=False):
+    import torch
+
+    from pipelines.train_two_tower import fit_tower
+
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", type=Path, default=Path("data/ml-1m"))
     parser.add_argument("--output", type=Path, default=Path("artifacts/retrieval-only" if retrieval_only else "artifacts"))
@@ -114,37 +114,11 @@ def main(retrieval_only=False):
     }, indent=2) + "\n")
     if retrieval_only:
         return
-    catalog = Catalog(args.output, load_ranker=False)
-    matrices, labels = [], []
-    for user, relevant in targets(validation, catalog.history, items).items():
-        ids, matrix = catalog.candidates(user)
-        # Simulate a session preference from previously observed training interactions.
-        prior = sorted(catalog.history.get(user, ()))
-        if prior:
-            genre = movies[prior[user % len(prior)]]["genres"][0]
-            matched = matrix.copy()
-            matched[:, 2] = [genre in movies[i]["genres"] for i in ids]
-            matrices.append(matched)
-            labels.extend(int(i in relevant) for i in ids)
-        matrices.append(matrix)
-        labels.extend(int(i in relevant) for i in ids)
-    ranker = XGBClassifier(n_estimators=80, max_depth=4, n_jobs=2, random_state=42)
-    ranker.fit(np.concatenate(matrices), labels)
-    ranker.save_model(args.output / "ranker.json")
-    catalog.ranker = ranker
-    results = defaultdict(list)
-    cohort = targets(test, catalog.history, items)
-    for user, relevant in cohort.items():
-        ids, matrix = catalog.candidates(user)
-        ranked = ids[np.argsort(-ranker.predict_proba(matrix)[:, 1], kind="stable")][:10]
-        popular = [i for i in catalog.pop_order if i not in catalog.history.get(user, ())][:10]
-        for name, ranking in (("popularity", popular), ("retrieval", ids[:10]), ("ranker", ranked)):
-            results[name].append(measure([i in relevant for i in ranking], relevant))
+    from pipelines.train_ranker import fit_and_evaluate
+
+    ranker_report = fit_and_evaluate(args.output, validation, test)
     report = dict(device=args.device, epochs=args.epochs, split_sizes=list(map(len, (base, validation, test))),
-                  test_users=len(cohort), test_known_unseen_positives=sum(map(len, cohort.values())),
-                  seconds=round(time.perf_counter()-start, 2),
-                  metrics={k: dict(zip(("recall_at_10", "ndcg_at_10"), np.mean(v, axis=0)))
-                           for k, v in results.items()})
+                  seconds=round(time.perf_counter()-start, 2), **ranker_report)
     output = json.dumps(report, indent=2)
     (args.output / "offline.json").write_text(output + "\n")
     print(output)

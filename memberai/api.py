@@ -1,28 +1,25 @@
 import asyncio
 from contextlib import asynccontextmanager, closing
 import hashlib
-import json
 import os
 from pathlib import Path
 import sqlite3
-import time
 from typing import Annotated, Literal
 
 import faiss
 from fastapi import FastAPI, HTTPException, Response
 import httpx
 from prometheus_client import CollectorRegistry, Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
+from app.ab_testing.router import EXPERIMENT, Variant, log_exposure, variant
+from app.orchestrator.llm_reranker import Circuit, Fallback, rerank
 from memberai.retrieval import Catalog
 
-EXPERIMENT = "llm_rerank_v1"
 Identifier = Annotated[str, Field(min_length=1, max_length=80, pattern=r"^[a-zA-Z0-9_-]+$")]
 PositiveId = Annotated[int, Field(gt=0, le=2**53 - 1)]
-Variant = Literal["control", "treatment"]
-Fallback = Literal["disabled", "circuit_open", "budget", "timeout", "upstream", "invalid_output"]
 
 
 class Contract(BaseModel):
@@ -58,47 +55,6 @@ class Click(Contract):
     item_id: PositiveId
 
 
-class Rerank(Contract):
-    item_ids: Annotated[list[PositiveId], Field(max_length=20)]
-
-
-def variant(user: int) -> Variant:
-    digest = hashlib.sha256(f"{EXPERIMENT}:{user}".encode()).digest()
-    return "treatment" if int.from_bytes(digest[:8], "big") < 2**63 else "control"
-
-
-class Circuit:
-    def __init__(self, threshold=3, cooldown=15.0):
-        self.threshold = threshold
-        self.cooldown = cooldown
-        self.failures = 0
-        self.until = 0.0
-        self.probe = False
-        self.generation = 0
-
-    def begin(self):
-        if not self.until:
-            return self.generation
-        if time.monotonic() < self.until or self.probe:
-            return None
-        self.probe = True
-        return self.generation
-
-    def finish(self, generation, success):
-        if generation != self.generation:
-            return
-        if success:
-            self.failures = 0
-            self.until = 0
-            self.probe = False
-        else:
-            self.failures += 1
-            if self.failures >= self.threshold:
-                self.until = time.monotonic() + self.cooldown
-                self.probe = False
-                self.generation += 1
-
-
 class EventStore:
     def __init__(self, path):
         self.path = path
@@ -129,9 +85,11 @@ class EventStore:
     def expose(self, request, response):
         # Omit free-text intent from telemetry. Hash the canonical request for replay detection.
         with closing(self.connect()) as db, db:
-            db.execute("INSERT OR IGNORE INTO exposures(id,user,request,response) VALUES(?,?,?,?)",
+            insert = db.execute("INSERT OR IGNORE INTO exposures(id,user,request,response) VALUES(?,?,?,?)",
                        (request.request_id, request.user_id, fingerprint(request),
                         response.model_dump_json()))
+        if insert.rowcount:
+            log_exposure(request.request_id, request.user_id, response.variant)
         return self.read(request)
 
     def click(self, event):
@@ -151,44 +109,6 @@ class EventStore:
 
 def fingerprint(request):
     return hashlib.sha256(request.model_dump_json().encode()).hexdigest()
-
-
-async def rerank(client, model, circuit, candidates, query, deadline, reserve):
-    remaining = deadline - asyncio.get_running_loop().time() - reserve
-    if remaining <= 0:
-        return candidates, "budget"
-    ticket = circuit.begin()
-    if ticket is None:
-        return candidates, "circuit_open"
-    success = False
-    try:
-        async with asyncio.timeout(remaining):
-            response = await client.post("chat/completions", json={
-                "model": model, "temperature": 0, "max_tokens": 192,
-                "messages": [
-                    {"role": "system", "content": "Rank candidates by the user's intent. Return only a JSON object with item_ids as a complete permutation of candidate IDs."},
-                    {"role": "user", "content": json.dumps({
-                        "intent": query,
-                        "candidates": [{k: v for k, v in item.items() if k != "score"}
-                                       for item in candidates],
-                    })},
-                ],
-            })
-            response.raise_for_status()
-            result = Rerank.model_validate_json(response.json()["choices"][0]["message"]["content"])
-            by_id = {item["item_id"]: item for item in candidates}
-            if len(result.item_ids) != len(by_id) or set(result.item_ids) != set(by_id):
-                return candidates, "invalid_output"
-            success = True
-            return [by_id[item] for item in result.item_ids], None
-    except (TimeoutError, httpx.TimeoutException):
-        return candidates, "timeout"
-    except httpx.HTTPError:
-        return candidates, "upstream"
-    except (ValidationError, ValueError, TypeError, KeyError, IndexError):
-        return candidates, "invalid_output"
-    finally:
-        circuit.finish(ticket, success)
 
 
 def rank(catalog, user, genre):

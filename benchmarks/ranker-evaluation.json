@@ -1,0 +1,24 @@
+{
+  "test_users": 1186,
+  "test_known_unseen_positives": 54334,
+  "ndcg_at_10_lift": 0.04566641990205994,
+  "metrics": {
+    "popularity": {
+      "recall_at_10": 0.052557015172564475,
+      "ndcg_at_10": 0.196083785192328
+    },
+    "retrieval": {
+      "recall_at_10": 0.03740348139737715,
+      "ndcg_at_10": 0.14063898514333906
+    },
+    "ranker": {
+      "recall_at_10": 0.05264915952744909,
+      "ndcg_at_10": 0.186305405045399
+    }
+  },
+  "split_sizes": [
+    800164,
+    100024,
+    100021
+  ]
+}

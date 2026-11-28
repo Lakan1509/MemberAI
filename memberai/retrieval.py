@@ -1,3 +1,4 @@
+from collections import Counter
 import json
 from pathlib import Path
 
@@ -20,6 +21,12 @@ class Catalog:
         self.popularity = np.asarray(meta["popularity"], dtype="float32")
         self.pop_order = np.argsort(-self.popularity, kind="stable")
         self.index = faiss.read_index(str(directory / "items.faiss"))
+        self.activity = {user: np.log1p(len(items)) for user, items in self.history.items()}
+        self.genre_affinity = {}
+        for user, items in self.history.items():
+            counts = Counter(genre for item in items for genre in self.movies[item]["genres"])
+            total = sum(counts.values())
+            self.genre_affinity[user] = {genre: count / total for genre, count in counts.items()}
         self.ranker = None
         if load_ranker:
             self.ranker = xgb.XGBClassifier(n_jobs=1)
@@ -38,10 +45,24 @@ class Catalog:
         match = [genre in self.movies[i]["genres"] for i in ids]
         return ids, features([s for _, s in eligible], self.popularity[ids], match)
 
+    def ranker_features(self, user, ids, base_features):
+        affinity = self.genre_affinity.get(user, {})
+        genres = [self.movies[i]["genres"] for i in ids]
+        return np.column_stack((
+            base_features[:, 0],
+            np.full(len(ids), self.activity.get(user, 0.0)),
+            base_features[:, 1],
+            [sum(affinity.get(genre, 0.0) for genre in item_genres) for item_genres in genres],
+            [len(item_genres) for item_genres in genres],
+            base_features[:, 2],
+        )).astype("float32")
+
     def recommend(self, user, genre, k):
         ids, matrix = self.candidates(user, genre)
         if not len(ids):
             return []
+        if self.ranker.n_features_in_ != matrix.shape[1]:
+            matrix = self.ranker_features(user, ids, matrix)
         scores = self.ranker.predict_proba(matrix)[:, 1]
         order = np.argsort(-scores, kind="stable")[:k]
         return [dict(self.movies[ids[i]], score=float(scores[i])) for i in order]
