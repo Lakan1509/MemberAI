@@ -4,7 +4,7 @@ import time
 from typing import Annotated, Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 Fallback = Literal["disabled", "circuit_open", "budget", "timeout", "upstream", "invalid_output"]
 PositiveId = Annotated[int, Field(gt=0, le=2**53 - 1)]
@@ -13,6 +13,20 @@ PositiveId = Annotated[int, Field(gt=0, le=2**53 - 1)]
 class Rerank(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     item_ids: Annotated[list[PositiveId], Field(max_length=20)]
+
+
+class RankedItem(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    item_id: PositiveId
+    rationale: Annotated[str, Field(min_length=1, max_length=160)]
+
+
+class ExplainedRerank(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    ranked_items: Annotated[list[RankedItem], Field(min_length=1, max_length=20)]
+
+
+OUTPUT = TypeAdapter(Rerank | ExplainedRerank)
 
 
 class Circuit:
@@ -59,7 +73,7 @@ async def rerank(client, model, circuit, candidates, query, deadline, reserve):
         response = await asyncio.wait_for(client.post("chat/completions", json={
             "model": model, "temperature": 0, "max_tokens": 192,
             "messages": [
-                {"role": "system", "content": "Rank candidates by the user's intent. Return only a JSON object with item_ids as a complete permutation of candidate IDs."},
+                {"role": "system", "content": "Rank candidates by the user's intent. Return only JSON. Use item_ids with all candidate IDs in rank order, or ranked_items with item_id and a short rationale for each explained pick."},
                 {"role": "user", "content": json.dumps({
                     "intent": query,
                     "candidates": [{k: v for k, v in item.items() if k != "score"}
@@ -68,12 +82,21 @@ async def rerank(client, model, circuit, candidates, query, deadline, reserve):
             ],
         }), timeout=remaining)
         response.raise_for_status()
-        result = Rerank.model_validate_json(response.json()["choices"][0]["message"]["content"])
+        result = OUTPUT.validate_json(response.json()["choices"][0]["message"]["content"])
         by_id = {item["item_id"]: item for item in candidates}
-        if len(result.item_ids) != len(by_id) or set(result.item_ids) != set(by_id):
-            return candidates, "invalid_output"
+        if isinstance(result, Rerank):
+            ids = result.item_ids
+            if len(ids) != len(by_id) or set(ids) != set(by_id):
+                return candidates, "invalid_output"
+            ranked = [by_id[item] for item in ids]
+        else:
+            entries = {entry.item_id: entry.rationale for entry in result.ranked_items}
+            if len(entries) != len(result.ranked_items) or entries.keys() - by_id.keys():
+                return candidates, "invalid_output"
+            ranked = [dict(by_id[item], rationale=rationale) for item, rationale in entries.items()]
+            ranked.extend(item for item in candidates if item["item_id"] not in entries)
         success = True
-        return [by_id[item] for item in result.item_ids], None
+        return ranked, None
     except (TimeoutError, httpx.TimeoutException):
         return candidates, "timeout"
     except httpx.HTTPError:

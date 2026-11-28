@@ -12,12 +12,18 @@ def features(similarity, popularity, genre_match):
 
 
 class Catalog:
-    def __init__(self, directory: Path, load_ranker=True):
+    def __init__(self, directory: Path, load_ranker=True, *, population_embedding=False):
         meta = json.loads((directory / "catalog.json").read_text())
         self.movies = meta["movies"]
         self.history = {int(k): set(v) for k, v in meta["history"].items()}
         self.users = {int(k): v for k, v in meta["users"].items()}
         self.vectors = np.load(directory / "users.npy", allow_pickle=False)
+        self.population_vector = None
+        if population_embedding and len(self.vectors):
+            mean = self.vectors.mean(axis=0, keepdims=True)
+            norm = np.linalg.norm(mean)
+            if norm > 1e-8:
+                self.population_vector = (mean / norm).astype("float32")
         self.popularity = np.asarray(meta["popularity"], dtype="float32")
         self.pop_order = np.argsort(-self.popularity, kind="stable")
         self.index = faiss.read_index(str(directory / "items.faiss"))
@@ -35,8 +41,9 @@ class Catalog:
     def candidates(self, user, genre="", limit=100):
         seen = self.history.get(user, set())
         count = min(len(self.movies), limit + len(seen))
-        if user in self.users:
-            scores, ids = self.index.search(self.vectors[[self.users[user]]], count)
+        vector = self.vectors[[self.users[user]]] if user in self.users else self.population_vector
+        if vector is not None:
+            scores, ids = self.index.search(vector, count)
             pairs = zip(ids[0], scores[0])
         else:
             pairs = ((i, 0.0) for i in self.pop_order[:count])

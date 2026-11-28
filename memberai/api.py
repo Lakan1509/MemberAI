@@ -2,21 +2,20 @@ import asyncio
 from contextlib import asynccontextmanager, closing
 import hashlib
 import os
-from pathlib import Path
 import sqlite3
 from typing import Annotated, Literal
 
-import faiss
 from fastapi import FastAPI, HTTPException, Response
 import httpx
-from prometheus_client import CollectorRegistry, Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
+from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
 from pydantic import BaseModel, ConfigDict, Field
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
-from app.ab_testing.router import EXPERIMENT, Variant, log_exposure, variant
+from app.ab_testing.router import ARM_NAMES, EXPERIMENT, Variant, log_exposure, variant
 from app.orchestrator.llm_reranker import Circuit, Fallback, rerank
-from memberai.retrieval import Catalog
+from app.observability.metrics import ServingMetrics
+from app.recsys.service import TwoStageRecSysService, rank
 
 Identifier = Annotated[str, Field(min_length=1, max_length=80, pattern=r"^[a-zA-Z0-9_-]+$")]
 PositiveId = Annotated[int, Field(gt=0, le=2**53 - 1)]
@@ -41,12 +40,30 @@ class Movie(Contract):
     score: Annotated[float, Field(ge=0, le=1)]
 
 
+class OnlineMovie(Movie):
+    rationale: Annotated[str, Field(min_length=1, max_length=160)] | None = None
+
+
 class Recommendations(Contract):
     request_id: Identifier
     experiment_id: Literal["llm_rerank_v1"] = EXPERIMENT
     variant: Variant
     fallback: Fallback | None = None
+    items: list[OnlineMovie]
+
+
+class LegacyRecommendations(Recommendations):
     items: list[Movie]
+
+
+class OnlineRecommendation(Contract):
+    request_id: Identifier
+    user_id: PositiveId
+    experiment_id: Literal["llm_rerank_v1"]
+    variant: Literal["control_recsys", "treatment_llm_orchestrated"]
+    fallback_triggered: bool
+    serving_latency_ms: Annotated[float, Field(ge=0)]
+    items: list[OnlineMovie]
 
 
 class Click(Contract):
@@ -90,7 +107,7 @@ class EventStore:
                         response.model_dump_json()))
         if insert.rowcount:
             log_exposure(request.request_id, request.user_id, response.variant)
-        return self.read(request)
+        return self.read(request), bool(insert.rowcount)
 
     def click(self, event):
         with closing(self.connect()) as db, db:
@@ -111,23 +128,12 @@ def fingerprint(request):
     return hashlib.sha256(request.model_dump_json().encode()).hexdigest()
 
 
-def rank(catalog, user, genre):
-    # FAISS sets its OpenMP limit on the invoking thread.
-    faiss.omp_set_num_threads(1)
-    return catalog.recommend(user, genre, 20)
-
-
 def create_app(catalog=None, client=None, session_store=None):
-    registry = CollectorRegistry()
-    latency = Histogram("memberai_recommend_seconds", "Recommendation latency",
-                        ["variant"], registry=registry,
-                        buckets=(.001, .002, .005, .01, .02, .035, .05, .075, .1, .15, .2, .25, .5, 1, 2))
-    fallbacks = Counter("memberai_fallbacks", "Recommendation fallbacks", ["reason"], registry=registry)
-    session_errors = Counter("memberai_session_errors", "Redis errors", ["operation"], registry=registry)
+    telemetry = ServingMetrics()
 
     @asynccontextmanager
     async def lifespan(app):
-        app.state.catalog = catalog or Catalog(Path(os.getenv("ARTIFACT_DIR", "artifacts")))
+        app.state.catalog = catalog or TwoStageRecSysService(os.getenv("ARTIFACT_DIR", "artifacts"))
         app.state.events = EventStore(os.getenv("EVENT_DB", "events.sqlite"))
         app.state.circuit = Circuit()
         app.state.slots = asyncio.Semaphore(8)
@@ -155,17 +161,20 @@ def create_app(catalog=None, client=None, session_store=None):
     async def health():
         return {"status": "ready"}
 
+    @app.get("/health")
+    async def health_compat():
+        return {"status": "ok"}
+
     @app.get("/metrics")
     async def metrics():
-        return Response(generate_latest(registry), headers={"Content-Type": CONTENT_TYPE_LATEST})
+        return Response(generate_latest(telemetry.registry), headers={"Content-Type": CONTENT_TYPE_LATEST})
 
-    @app.post("/v1/recommendations", response_model=Recommendations)
-    async def recommend(request: Recommend):
+    async def serve(request: Recommend):
         state = app.state
         arm = variant(request.user_id)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + request.latency_budget_ms / 1000
-        with latency.labels(arm).time():
+        with telemetry.latency.labels(arm).time():
             try:
                 async with asyncio.timeout_at(deadline):
                     previous = await asyncio.to_thread(state.events.read, request)
@@ -177,7 +186,7 @@ def create_app(catalog=None, client=None, session_store=None):
                             async with asyncio.timeout(min(.015, request.latency_budget_ms / 4000)):
                                 genre = await state.redis.get(f"memberai:genre:{request.user_id}") or ""
                         except (TimeoutError, RedisError):
-                            session_errors.labels("read").inc()
+                            telemetry.session_errors.labels("read").inc()
                     async with state.slots:
                         items = await asyncio.to_thread(rank, state.catalog, request.user_id, genre)
                         reason = None
@@ -189,15 +198,40 @@ def create_app(catalog=None, client=None, session_store=None):
                                                              state.circuit, items, request.context_query, deadline,
                                                              min(.045, request.latency_budget_ms / 3000))
                     response = Recommendations(request_id=request.request_id, variant=arm,
-                                               fallback=reason, items=[Movie(**item) for item in items[:request.top_k]])
-                    committed = await asyncio.to_thread(state.events.expose, request, response)
-                    if committed.fallback:
-                        fallbacks.labels(committed.fallback).inc()
+                                               fallback=reason, items=[OnlineMovie(**item) for item in items[:request.top_k]])
+                    committed, inserted = await asyncio.to_thread(state.events.expose, request, response)
+                    if inserted:
+                        telemetry.exposures.labels(EXPERIMENT, ARM_NAMES[arm]).inc()
+                        if committed.fallback:
+                            telemetry.fallbacks.labels(committed.fallback).inc()
+                            telemetry.llm_fallbacks.labels(EXPERIMENT).inc()
                     return committed
             except TimeoutError as exc:
                 raise HTTPException(504, "Recommendation deadline exceeded") from exc
             except sqlite3.OperationalError as exc:
                 raise HTTPException(503, "Event store unavailable") from exc
+
+    @app.post("/v1/recommendations", response_model=LegacyRecommendations)
+    async def recommend(request: Recommend):
+        started = asyncio.get_running_loop().time()
+        response = await serve(request)
+        observe(response, started)
+        return response.model_dump(exclude={"items": {"__all__": {"rationale"}}})
+
+    def observe(response, started):
+        elapsed = (asyncio.get_running_loop().time() - started) * 1000
+        telemetry.outcomes.labels(ARM_NAMES[response.variant], str(bool(response.fallback)).lower()).observe(elapsed)
+        return round(elapsed, 2)
+
+    @app.post("/v1/recommend", response_model=OnlineRecommendation)
+    async def recommend_online(request: Recommend):
+        started = asyncio.get_running_loop().time()
+        response = await serve(request)
+        return OnlineRecommendation(
+            request_id=response.request_id, user_id=request.user_id, experiment_id=response.experiment_id,
+            variant=ARM_NAMES[response.variant], fallback_triggered=response.fallback is not None,
+            serving_latency_ms=observe(response, started), items=response.items,
+        )
 
     @app.post("/v1/events/click", status_code=204)
     async def click(event: Click):
@@ -210,7 +244,7 @@ def create_app(catalog=None, client=None, session_store=None):
                 async with asyncio.timeout(.025):
                     await app.state.redis.set(f"memberai:genre:{event.user_id}", genre, ex=1800)
             except (TimeoutError, RedisError):
-                session_errors.labels("write").inc()
+                telemetry.session_errors.labels("write").inc()
         return Response(status_code=204)
 
     return app
