@@ -4,7 +4,7 @@ A portfolio recommendation service that combines a two-stage recommender with an
 
 ```mermaid
 flowchart TD
-    R["POST /v1/recommendations"] --> F["Two-tower embeddings and FAISS"]
+    R["POST /v1/recommend"] --> F["Two-tower embeddings and FAISS"]
     F --> X["XGBoost ranker"]
     S["Redis session genre"] --> X
     X --> A["Stable user-level assignment"]
@@ -31,16 +31,20 @@ unzip -q data/ml-1m.zip -d data
 python -m memberai.train --epochs 5 --device cpu
 # Use --device mps on Apple Silicon.
 python -m pytest -q
-python -m uvicorn memberai.api:app --host 127.0.0.1 --port 8000
+python -m uvicorn app.api.main:app --host 127.0.0.1 --port 8000
 ```
 
 After training, `docker compose up --build` runs the API with Redis 7 and Prometheus. It binds the API and Prometheus to loopback on ports 8000 and 9090. For a native API process, set `REDIS_URL=redis://127.0.0.1:6379/0` to use a local Redis service. Redis holds a click-derived genre for 30 minutes. The service continues with an empty session feature if Redis is unavailable.
 
 ```bash
-curl -fsS http://127.0.0.1:8000/v1/recommendations \
+curl -fsS http://127.0.0.1:8000/v1/recommend \
   -H 'Content-Type: application/json' \
   -d '{"request_id":"demo-1","user_id":42,"context_query":"a funny sci-fi movie","top_k":5,"latency_budget_ms":250}'
 ```
+
+The online response includes the assigned arm, whether LLM fallback occurred, elapsed serving time, and ranked items. Cold-start users are retrieved using the normalized population-average embedding, then ranked with item popularity among the features. The existing `/v1/recommendations` endpoint retains its response schema. `/health` and `/healthz` both report service readiness once artifacts load.
+
+Prometheus exposes `member_ai_recommend_latency_ms` for completed responses, `member_ai_ab_exposure_total` for unique persisted exposures, and `member_ai_llm_fallback_total` for persisted fallback responses. Replaying a request ID counts as another served response and reuses the original exposure.
 
 Post `request_id`, `user_id`, and an exposed `item_id` to `/v1/events/click`. Exposure retries return the stored response for the same request. A changed payload with the same request ID returns HTTP 409. Clicks are attributed to the exact exposure and repeated click events count once. `python -m memberai.experiment events.sqlite` reports user counts, exposures, exposure CTR, and fallback counts by arm. CTR is descriptive. Live inference of treatment effect would require client impression instrumentation and analysis at the randomized user level.
 
@@ -51,10 +55,10 @@ Point `LLM_BASE_URL` to a reachable OpenAI-compatible `/v1` base URL and set `LL
 ```bash
 vllm serve Qwen/Qwen2.5-1.5B-Instruct --served-model-name memberai --port 8001
 LLM_BASE_URL=http://127.0.0.1:8001/v1 LLM_MODEL=memberai \
-  python -m uvicorn memberai.api:app --host 127.0.0.1 --port 8000
+  python -m uvicorn app.api.main:app --host 127.0.0.1 --port 8000
 ```
 
-Treatment sends the intent and up to 20 candidate records to the configured model endpoint. The service validates a complete permutation of the original IDs and reconstructs responses using catalog metadata. The circuit breaker opens after three consecutive failures, waits 15 seconds, and allows one recovery probe per service process. Calls that exhaust the core request budget return HTTP 504. The LLM sub-deadline reserves time for fallback and the exposure write.
+Treatment sends the intent and up to 20 candidate records to the configured model endpoint. The service validates candidate IDs and reconstructs responses using catalog metadata. It accepts a complete permutation or a subset with short rationales, then fills open slots from Stage 2 in rank order. The circuit breaker opens after three consecutive failures, waits 15 seconds, and allows one recovery probe per service process. Calls that exhaust the core request budget return HTTP 504. The LLM sub-deadline reserves time for fallback and the exposure write.
 
 The proof-of-concept serving boundary is a trusted local network. A public deployment needs identity from an authenticated gateway, rate limiting, event retention controls, and shared storage for multiple replicas. SQLite records recommendation responses as server-side exposures and persists hashed request fingerprints. The Redis feature write is best effort after durable click logging. Raw intents are sent only to the configured inference endpoint during treatment and are omitted from the event database.
 
