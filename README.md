@@ -1,4 +1,4 @@
-# MemberAI
+# MemberAI — Real-Time Recommendations and LLM Orchestration
 
 A portfolio recommendation service that combines a two-stage recommender with an optional LLM reranker for in-session intent. MovieLens 1M supplies the offline training and evaluation data.
 
@@ -47,6 +47,18 @@ The online response includes the assigned arm, whether LLM fallback occurred, el
 Prometheus exposes `member_ai_recommend_latency_ms` for completed responses, `member_ai_ab_exposure_total` for unique persisted exposures, and `member_ai_llm_fallback_total` for persisted fallback responses. Replaying a request ID counts as another served response and reuses the original exposure.
 
 Post `request_id`, `user_id`, and an exposed `item_id` to `/v1/events/click`. Exposure retries return the stored response for the same request. A changed payload with the same request ID returns HTTP 409. Clicks are attributed to the exact exposure and repeated click events count once. `python -m memberai.experiment events.sqlite` reports user counts, exposures, exposure CTR, and fallback counts by arm. CTR is descriptive. Live inference of treatment effect would require client impression instrumentation and analysis at the randomized user level.
+
+### Deployment profiles
+
+`docker compose up --build` starts the CPU stack. Set `MEMBERAI_ARTIFACTS=./artifacts/retrieval-only` when using the standalone training commands. API and Prometheus bind to localhost. Redis and the optional vLLM service remain on the Compose network. SQLite events use a persistent named volume.
+
+On a Linux host with Docker configured for an NVIDIA GPU, enable the pinned vLLM profile:
+
+```bash
+LLM_BASE_URL=http://vllm:8000/v1 LLM_MODEL=memberai docker compose --profile gpu up --build
+```
+
+The GPU profile serves Qwen2.5-1.5B-Instruct under the alias `memberai`. The API can start while the model loads and uses the normal fallback during upstream errors. Both profile configurations were validated with Docker Compose. Runtime validation of the GPU container needs an NVIDIA host. See [vLLM's Docker deployment guide](https://docs.vllm.ai/en/stable/deployment/docker/).
 
 ### LLM serving
 
@@ -112,6 +124,27 @@ LLM_BASE_URL=http://127.0.0.1:8001/v1 LLM_MODEL=memberai python -m memberai.repl
 See [benchmark JSON](benchmarks/) for per-arm metrics. A live local Redis 7.4.2 and Uvicorn smoke test verified the recommendation, attributed click, Redis TTL, and metrics paths. Replay ran on Linux x86-64 CPU. The vLLM example, Docker Compose stack, and Apple Silicon path require validation on their target environments.
 
 For live p95 use `histogram_quantile(0.95, sum by (le, variant) (rate(memberai_recommend_seconds_bucket[5m])))` in Prometheus. Use `0.99` for p99. Fallbacks use `memberai_fallbacks_total` grouped by reason.
+
+### Tail-latency benchmark
+
+```bash
+python -m pipelines.benchmark_ab_and_latency --artifacts artifacts/retrieval-only
+```
+
+The benchmark calls `POST /v1/recommend` using trained MovieLens artifacts, an isolated SQLite event database, and an in-process mock OpenAI-compatible endpoint. Each scenario sends 200 requests at concurrency 16, balanced across the two deterministic arms, with a 150 ms request budget. The mock returns in 45 ms when fast and waits 350 ms on an injected spike. Its fixed seed selects spikes. The benchmark reports latency across all responses, including HTTP errors. Fallback percentages use HTTP 200 treatment responses as their denominator.
+
+| Scenario | Arm | p50 | p95 | p99 | HTTP 200 | Fallbacks |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | Control | 25.64 ms | 62.06 ms | 90.15 ms | 100/100 | 0 |
+| Baseline | Treatment | 36.56 ms | 134.67 ms | 153.07 ms | 95/100 | 65/95 |
+| 15% tail spikes | Control | 29.31 ms | 47.71 ms | 49.01 ms | 100/100 | 0 |
+| 15% tail spikes | Treatment | 76.83 ms | 109.53 ms | 115.85 ms | 100/100 | 15/100 |
+| Continuous spikes | Control | 25.50 ms | 102.33 ms | 118.55 ms | 100/100 | 0 |
+| Continuous spikes | Treatment | 25.51 ms | 123.09 ms | 140.54 ms | 97/100 | 97/97 |
+
+Total throughput was **352.84**, **263.02**, and **418.66 requests/s**, respectively, including failures. In the continuous-spike run, eight actual model attempts timed out and 89 completed requests skipped model calls because the circuit was open. The baseline and continuous-spike runs also returned 503s and 504s, indicating event-store and request-deadline failures under concurrent load. These are single-run Linux CPU measurements. The setup excludes Redis and uses ASGI transport, so the figures measure the application path with simulated upstream delay. See the [raw benchmark results](benchmarks/milestone-4-latency.json).
+
+For the five-epoch CPU retrieval run, epoch 5 reached **0.086078 Recall@20** and **0.234855 NDCG@10** on validation. The held-out Stage-1 and Stage-2 NDCG@10 scores were **0.140639** and **0.186305**, respectively.
 
 ### Interview trade-offs
 

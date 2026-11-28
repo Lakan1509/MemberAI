@@ -128,16 +128,16 @@ def fingerprint(request):
     return hashlib.sha256(request.model_dump_json().encode()).hexdigest()
 
 
-def create_app(catalog=None, client=None, session_store=None):
+def create_app(catalog=None, client=None, session_store=None, *, event_db=None, enable_redis=True):
     telemetry = ServingMetrics()
 
     @asynccontextmanager
     async def lifespan(app):
         app.state.catalog = catalog or TwoStageRecSysService(os.getenv("ARTIFACT_DIR", "artifacts"))
-        app.state.events = EventStore(os.getenv("EVENT_DB", "events.sqlite"))
+        app.state.events = EventStore(event_db or os.getenv("EVENT_DB", "events.sqlite"))
         app.state.circuit = Circuit()
         app.state.slots = asyncio.Semaphore(8)
-        redis_url = os.getenv("REDIS_URL")
+        redis_url = os.getenv("REDIS_URL") if enable_redis else None
         owned_redis = Redis.from_url(redis_url, decode_responses=True) if redis_url and session_store is None else None
         app.state.redis = session_store if session_store is not None else owned_redis
         base = os.getenv("LLM_BASE_URL")
