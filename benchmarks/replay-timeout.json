@@ -1,0 +1,34 @@
+{
+  "mode": "timeout",
+  "concurrency": 8,
+  "requests_per_second": 489.31,
+  "arms": {
+    "control": {
+      "count": 200,
+      "latency_ms": {
+        "p50": 12.908,
+        "p95": 20.71,
+        "p99": 48.091
+      },
+      "statuses": {
+        "200": 200
+      },
+      "fallbacks": {}
+    },
+    "treatment": {
+      "count": 200,
+      "latency_ms": {
+        "p50": 13.719,
+        "p95": 45.757,
+        "p99": 113.659
+      },
+      "statuses": {
+        "200": 200
+      },
+      "fallbacks": {
+        "circuit_open": 192,
+        "timeout": 8
+      }
+    }
+  }
+}

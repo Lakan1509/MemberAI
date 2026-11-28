@@ -1,0 +1,26 @@
+services:
+  api:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      EVENT_DB: /state/events.sqlite
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_MODEL: ${LLM_MODEL:-memberai}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+    volumes:
+      - ./artifacts:/app/artifacts:ro
+      - events:/state
+    depends_on:
+      - redis
+  redis:
+    image: redis:7-alpine
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+volumes:
+  events:
