@@ -1,0 +1,31 @@
+{
+  "mode": "valid",
+  "concurrency": 8,
+  "requests_per_second": 453.41,
+  "arms": {
+    "control": {
+      "count": 200,
+      "latency_ms": {
+        "p50": 15.993,
+        "p95": 23.798,
+        "p99": 52.851
+      },
+      "statuses": {
+        "200": 200
+      },
+      "fallbacks": {}
+    },
+    "treatment": {
+      "count": 200,
+      "latency_ms": {
+        "p50": 16.161,
+        "p95": 32.357,
+        "p99": 46.2
+      },
+      "statuses": {
+        "200": 200
+      },
+      "fallbacks": {}
+    }
+  }
+}

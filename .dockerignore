@@ -1,0 +1,8 @@
+.git
+.venv
+data
+artifacts
+benchmarks
+*.sqlite*
+**/__pycache__
+.env
