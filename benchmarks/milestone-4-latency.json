@@ -1,0 +1,131 @@
+[
+  {
+    "scenario": "baseline",
+    "requests": 200,
+    "concurrency": 16,
+    "request_budget_ms": 150,
+    "spike_probability": 0.0,
+    "mock_calls": 35,
+    "mock_spikes": 0,
+    "throughput_rps": 352.84,
+    "fallback_reasons": {
+      "timeout": 4,
+      "circuit_open": 61
+    },
+    "arms": {
+      "control_recsys": {
+        "requests": 100,
+        "status_counts": {
+          "200": 100
+        },
+        "latency_ms": {
+          "p50": 25.644,
+          "p95": 62.062,
+          "p99": 90.154
+        },
+        "fallbacks": 0,
+        "fallback_rate_among_http_200": 0.0
+      },
+      "treatment_llm_orchestrated": {
+        "requests": 100,
+        "status_counts": {
+          "200": 95,
+          "504": 2,
+          "503": 3
+        },
+        "latency_ms": {
+          "p50": 36.562,
+          "p95": 134.667,
+          "p99": 153.074
+        },
+        "fallbacks": 65,
+        "fallback_rate_among_http_200": 0.6842
+      }
+    }
+  },
+  {
+    "scenario": "tail",
+    "requests": 200,
+    "concurrency": 16,
+    "request_budget_ms": 150,
+    "spike_probability": 0.15,
+    "mock_calls": 100,
+    "mock_spikes": 15,
+    "throughput_rps": 263.02,
+    "fallback_reasons": {
+      "timeout": 15
+    },
+    "arms": {
+      "control_recsys": {
+        "requests": 100,
+        "status_counts": {
+          "200": 100
+        },
+        "latency_ms": {
+          "p50": 29.309,
+          "p95": 47.713,
+          "p99": 49.013
+        },
+        "fallbacks": 0,
+        "fallback_rate_among_http_200": 0.0
+      },
+      "treatment_llm_orchestrated": {
+        "requests": 100,
+        "status_counts": {
+          "200": 100
+        },
+        "latency_ms": {
+          "p50": 76.827,
+          "p95": 109.533,
+          "p99": 115.852
+        },
+        "fallbacks": 15,
+        "fallback_rate_among_http_200": 0.15
+      }
+    }
+  },
+  {
+    "scenario": "outage",
+    "requests": 200,
+    "concurrency": 16,
+    "request_budget_ms": 150,
+    "spike_probability": 1.0,
+    "mock_calls": 8,
+    "mock_spikes": 8,
+    "throughput_rps": 418.66,
+    "fallback_reasons": {
+      "timeout": 8,
+      "circuit_open": 89
+    },
+    "arms": {
+      "control_recsys": {
+        "requests": 100,
+        "status_counts": {
+          "200": 100
+        },
+        "latency_ms": {
+          "p50": 25.502,
+          "p95": 102.333,
+          "p99": 118.548
+        },
+        "fallbacks": 0,
+        "fallback_rate_among_http_200": 0.0
+      },
+      "treatment_llm_orchestrated": {
+        "requests": 100,
+        "status_counts": {
+          "200": 97,
+          "504": 1,
+          "503": 2
+        },
+        "latency_ms": {
+          "p50": 25.507,
+          "p95": 123.088,
+          "p99": 140.541
+        },
+        "fallbacks": 97,
+        "fallback_rate_among_http_200": 1.0
+      }
+    }
+  }
+]

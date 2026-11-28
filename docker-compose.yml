@@ -10,7 +10,7 @@ services:
       LLM_MODEL: ${LLM_MODEL:-memberai}
       LLM_API_KEY: ${LLM_API_KEY:-}
     volumes:
-      - ./artifacts:/app/artifacts:ro
+      - ${MEMBERAI_ARTIFACTS:-./artifacts}:/app/artifacts:ro
       - events:/state
     depends_on:
       - redis
@@ -22,5 +22,20 @@ services:
       - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+  vllm:
+    image: vllm/vllm-openai:v0.10.2
+    profiles: ["gpu"]
+    command: ["--model", "Qwen/Qwen2.5-1.5B-Instruct", "--served-model-name", "memberai", "--port", "8000"]
+    shm_size: "2gb"
+    volumes:
+      - model-cache:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
 volumes:
+  model-cache:
   events:
