@@ -68,6 +68,16 @@ python -m pipelines.train_two_tower --device mps --epochs 5
 
 The standalone command writes `artifacts/retrieval-only/` by default. Each epoch reports Recall@20 and NDCG@10 on the middle timestamp window. The last timestamp window stays reserved for the final two-stage comparison. The standalone output includes embeddings, the FAISS index, catalog mappings, and `retrieval_epochs.json`. Use `python -m memberai.train` to also train XGBoost and generate the serving bundle in `artifacts/`.
 
+## Train the stage-two ranker separately
+
+```bash
+python pipelines/train_ranker.py --artifacts artifacts/retrieval-only
+```
+
+This uses the existing FAISS candidates and trains on the middle timestamp window. Features include two-tower similarity, log user activity, log item popularity, historical genre affinity, genre count, and the Redis session-genre match. Historical affinity and activity come from the Stage-1 training history. The command writes `ranker.json` and `ranker_evaluation.json` beside the Stage-1 artifacts. Set `ARTIFACT_DIR=artifacts/retrieval-only` to serve this bundle.
+
+The Milestone 2 held-out result was **0.186305 NDCG@10** for Stage 2 versus **0.140639** for Stage 1, an absolute gain of **0.045666**. The popularity baseline reached **0.196084**. See [Milestone 2 metrics](benchmarks/ranker-evaluation.json). The table below records the original three-feature ranker run.
+
 ## Benchmarks
 
 The trainer uses one global timestamp split with 800,164 training ratings, 100,024 ranker-validation ratings, and 100,021 held-out test ratings. Ratings of at least four define relevance. Embeddings and popularity use the first window. XGBoost learns from candidates in the second window, including a genre feature derived from prior interactions. Test evaluation uses an empty session feature and measures 1,186 users with 54,334 held-out relevant items in the trained catalog. Users with no embedding receive popularity candidates. Unseen items outside the train catalog are excluded, so the metrics describe ranking within the eligible catalog.
